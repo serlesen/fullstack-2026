@@ -1,40 +1,27 @@
-import { useState, useEffect } from 'react';
-import type { UserResponse, UserRequest } from '../types/user';
-import { getUsers, createUser, deleteUser } from '../api/users';
+import { useState } from 'react';
+import type { UserRequest } from '../types/user';
+import { useUsers } from '../hooks/useUsers';
+import { useCreateUser, useDeleteUser } from '../hooks/useUserMutations';
 
 export function UserList() {
-  const [users, setUsers] = useState<UserResponse[]>([]);
   const [form, setForm] = useState<UserRequest>({ name: '', email: '' });
-  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    getUsers().then(setUsers).catch(() => setError('Failed to load users'));
-  }, []);
+  const { data: users = [], isLoading, isError } = useUsers();
+  const createUser = useCreateUser();
+  const deleteUser = useDeleteUser();
 
-  async function handleCreate(e: React.FormEvent) {
+  function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    try {
-      const created = await createUser(form);
-      setUsers([...users, created]);
-      setForm({ name: '', email: '' });
-    } catch {
-      setError('Failed to create user');
-    }
-  }
-
-  async function handleDelete(id: number) {
-    try {
-      await deleteUser(id);
-      setUsers(users.filter((u) => u.id !== id));
-    } catch {
-      setError('Failed to delete user');
-    }
+    createUser.mutate(form, {
+      onSuccess: () => setForm({ name: '', email: '' }),
+    });
   }
 
   return (
     <section>
       <h2>Users</h2>
-      {error && <p style={{ color: 'red' }}>{error}</p>}
+      {isError && <p style={{ color: 'red' }}>Failed to load users</p>}
+      {createUser.isError && <p style={{ color: 'red' }}>Failed to create user</p>}
 
       <form onSubmit={handleCreate} style={{ marginBottom: '1rem' }}>
         <input
@@ -50,22 +37,31 @@ export function UserList() {
           onChange={(e) => setForm({ ...form, email: e.target.value })}
           required
         />
-        <button type="submit">Add User</button>
+        <button type="submit" disabled={createUser.isPending}>
+          {createUser.isPending ? 'Adding...' : 'Add User'}
+        </button>
       </form>
 
-      <ul>
-        {users.map((user) => (
-          <li key={user.id}>
-            <strong>{user.name}</strong> — {user.email}
-            <span style={{ color: '#888', marginLeft: '0.5rem' }}>
-              (joined {new Date(user.joinedAt).toLocaleDateString()})
-            </span>
-            <button onClick={() => handleDelete(user.id)} style={{ marginLeft: '1rem' }}>
-              Delete
-            </button>
-          </li>
-        ))}
-      </ul>
+      {isLoading ? (
+        <p>Loading...</p>
+      ) : (
+        <ul>
+          {users.map((user) => (
+            <li key={user.id}>
+              <strong>{user.name}</strong> — {user.email}
+              <span style={{ color: '#888', marginLeft: '0.5rem' }}>
+                (joined {new Date(user.joinedAt).toLocaleDateString()})
+              </span>
+              <button
+                onClick={() => deleteUser.mutate(user.id)}
+                style={{ marginLeft: '1rem' }}
+              >
+                Delete
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

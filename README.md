@@ -323,3 +323,123 @@ export interface UserResponse {
 ```
 
 Rule: if you rename a field in the Java record, you rename it in the TypeScript interface in the same commit. No exceptions.
+
+---
+
+## Episode 2 — Modern State Management
+
+[Youtube video](https://youtu.be/4F9XwCTbYgw)
+
+### The Problem with the Old Approach
+
+The classic `useState` + `useEffect` pattern treats server data as local component state. This leads to:
+
+- **Duplicated requests** — two components needing the same user each fire their own fetch.
+- **Manual status flags** — every component carries its own `loading`, `error`, `data` state.
+- **No cache** — every mount triggers a network round-trip, even for data fetched seconds ago.
+- **No rollback** — optimistic updates are either missing or hand-rolled per component.
+
+---
+
+### 1. TanStack Query — Server State Separation
+
+`@tanstack/react-query` is installed and a `QueryClientProvider` wraps the app in `main.tsx`. All server data now lives in a shared, application-wide cache. Two components calling `useUsers()` share one request and one cache entry — no prop drilling, no context wiring.
+
+```ts
+// src/hooks/useUsers.ts
+export const useUsers = () =>
+  useQuery({ queryKey: ['users'], queryFn: getUsers, staleTime: 1000 * 60 * 5 });
+
+export const useUser = (id: number) =>
+  useQuery({ queryKey: ['users', id], queryFn: () => getUserById(id), staleTime: 1000 * 60 * 5 });
+```
+
+The query key `['users', id]` is both the cache key and the invalidation target. Any mutation that calls `invalidateQueries({ queryKey: ['users'] })` will refetch every query whose key starts with `'users'`.
+
+---
+
+### 2. Cache Hydration — Eliminating the Loading Flash
+
+The classic SPA loading spinner happens because the JS loads, the component mounts, and only then does the fetch fire. With hydration, the cache is pre-populated before the first render using data provided by the server (SSR payload or initial JSON embedded in the page):
+
+```ts
+// src/pages/UserPage.tsx
+if (serverUserData) {
+  queryClient.setQueryData(['users', userId], serverUserData);
+}
+const { data: user } = useUser(userId); // cache is already warm — no spinner
+```
+
+On the backend, a **Spring Data Projection** was added to `UserRepository`. Instead of loading the full `User` entity (including `joinedAt` and any future associations), it fetches only the three fields needed for the initial payload:
+
+```java
+// UserRepository.java
+@Query("SELECT u.id as id, u.name as name, u.email as email FROM User u WHERE u.id = :id")
+UserProjection findProjectedById(@Param("id") Long id);
+```
+
+```java
+// UserProjection.java
+public interface UserProjection {
+    Long getId();
+    String getName();
+    String getEmail();
+}
+```
+
+Spring Data maps the JPQL result to the interface automatically — no extra DTO class needed.
+
+---
+
+### 3. Optimistic Updates with Rollback
+
+Users hate waiting. If they delete a row, it should disappear instantly. If the server rejects the operation, the row should silently reappear. This is the full battle-tested pattern used for `useDeleteUser` and `useUpdateUser`:
+
+```
+onMutate  → cancel in-flight queries (step 1)
+          → snapshot the current cache value (step 2)
+          → apply the change to the cache immediately (step 3)
+onError   → restore the snapshot (step 4, silent rollback)
+onSettled → invalidate the query (step 5, re-sync with DB)
+```
+
+`onSettled` runs on both success and error, guaranteeing the cache always ends in sync with the database regardless of what happened.
+
+---
+
+### 4. Enterprise-Tuned QueryClient (`src/lib/queryClient.ts`)
+
+Leaving TanStack Query on its defaults means `staleTime: 0` — every component mount triggers a refetch. The right values depend on the domain:
+
+```ts
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 1000 * 30,           // data is fresh for 30s
+      gcTime: 1000 * 60 * 60,         // keep unused cache entries for 1 hour
+      retry: (failureCount, error) => {
+        if (error?.status === 404) return false; // don't retry Not Found
+        return failureCount < 3;
+      },
+      refetchOnWindowFocus: process.env.NODE_ENV === 'production',
+    },
+  },
+});
+```
+
+`staleTime` is the most important knob. A real-time dashboard might set it to `0`. A documentation site might use `1000 * 60 * 60`. The point is to configure it deliberately based on how often the underlying data actually changes.
+
+---
+
+### Files Added / Modified
+
+| File | Change |
+|------|--------|
+| `frontend/src/lib/queryClient.ts` | New — enterprise-tuned `QueryClient` |
+| `frontend/src/hooks/useUsers.ts` | New — `useUsers()` and `useUser(id)` query hooks |
+| `frontend/src/hooks/useUserMutations.ts` | New — `useCreateUser`, `useDeleteUser`, `useUpdateUser` with optimistic updates |
+| `frontend/src/pages/UserPage.tsx` | New — cache hydration demo component |
+| `frontend/src/components/UserList.tsx` | Migrated from `useState`/`useEffect` to TanStack Query hooks |
+| `frontend/src/main.tsx` | Added `QueryClientProvider` |
+| `backend/.../repositories/UserProjection.java` | New — Spring Data Projection interface |
+| `backend/.../repositories/UserRepository.java` | Added `findProjectedById` with `@Query` |
